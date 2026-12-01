@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="スコアノート">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<link rel="apple-touch-icon" href="icon.png">
+<title>スコアノート</title>
+<style>
+  :root{--ink:#1b2530;--soft:#aab7c4;--accent:#2b6cb0;--gold:#d4a72c;}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+  html,body{margin:0;padding:0;height:100%;}
+  body{font-family:"Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic",Meiryo,sans-serif;background:var(--ink);color:#fff;}
+  .hidden{display:none !important;}
+  body.shield .scr{visibility:hidden;}
+  .scr{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;}
+  h2{margin:0 0 6px;font-size:18px;letter-spacing:.08em;}
+  p{margin:0 0 18px;font-size:12px;color:var(--soft);line-height:1.7;}
+  input{width:220px;font-size:24px;text-align:center;letter-spacing:.3em;padding:10px;border-radius:10px;border:none;margin-bottom:10px;}
+  .lbtn{width:240px;padding:13px;border-radius:10px;border:none;background:var(--accent);color:#fff;font-size:16px;font-weight:700;font-family:inherit;margin-bottom:10px;}
+  .lbtn.w{background:#fff;color:var(--ink);}
+  .lbtn.g{background:var(--gold);color:var(--ink);}
+  .sub{width:240px;padding:10px;border-radius:10px;border:1px solid #3a4756;background:none;color:#cfdae4;font-size:13px;font-family:inherit;margin-bottom:8px;}
+  .lerr{color:#ffb4b4;font-size:13px;min-height:20px;margin-top:4px;}
+  .lkor{font-size:12px;color:var(--soft);margin-bottom:10px;}
+  .reset{margin-top:30px;background:none;border:none;color:#7f8c99;font-size:11px;text-decoration:underline;font-family:inherit;}
+  .note{font-size:11px;color:#7f8c99;margin-top:14px;max-width:280px;}
+</style>
+</head>
+<body>
+
+<div class="scr" id="lock">
+  <h2>スコアノート</h2>
+  <p id="lkMsg">パスコードを入力してください</p>
+  <button class="lbtn w hidden" id="lkFid">Face IDで開く</button>
+  <div class="lkor hidden" id="lkOr">またはパスコード</div>
+  <input type="password" id="lkPass" inputmode="numeric" autocomplete="off" maxlength="12">
+  <input type="password" id="lkPass2" inputmode="numeric" autocomplete="off" maxlength="12" class="hidden" placeholder="もう一度">
+  <button class="lbtn" id="lkBtn">開く</button>
+  <div class="lerr" id="lkErr"></div>
+  <button class="reset" id="lkReset">パスコードを忘れた（最初からやり直す）</button>
+</div>
+
+<div class="scr hidden" id="home">
+  <h2>スコアノート</h2>
+  <p id="hMsg">開いています…</p>
+  <button class="lbtn g" id="goBtn">開く</button>
+  <button class="sub" id="fidBtn">Face IDで開けるようにする</button>
+  <button class="sub" id="lockBtn">ロック</button>
+  <div class="note" id="fidNote"></div>
+</div>
+
+<script>
+"use strict";
+/* 閲覧先（中身はこのファイルには一切置かない。開くにはClaudeへのログインが必要） */
+const VIEW_URL = "https://claude.ai/artifact/FRE9paR9AYwrMc1eTekWmR";
+const SKEY = "score_note_v1", FKEY = "score_note_fid_v1";
+const enc = new TextEncoder(), dec = new TextDecoder();
+const $ = id => document.getElementById(id);
+const b64 = u => btoa(String.fromCharCode(...new Uint8Array(u)));
+const ub64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const rnd = n => crypto.getRandomValues(new Uint8Array(n));
+let OPEN = false, PASS = null, fidPending = null, lockMode = "open";
+
+/* ===== パスコード（PBKDF2 25万回＋AES-GCMで確認用の暗号文だけ保存） ===== */
+async function deriveKey(pass, salt){
+  const base = await crypto.subtle.importKey("raw", enc.encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:250000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["encrypt","decrypt"]);
+}
+async function seal(pass){
+  const salt = rnd(16), iv = rnd(12), k = await deriveKey(pass, salt);
+  const ct = await crypto.subtle.encrypt({name:"AES-GCM", iv}, k, enc.encode(JSON.stringify({ok:1})));
+  localStorage.setItem(SKEY, JSON.stringify({v:1, salt:b64(salt), iv:b64(iv), ct:b64(ct)}));
+}
+async function check(pass){
+  try{
+    const o = JSON.parse(localStorage.getItem(SKEY));
+    const k = await deriveKey(pass, ub64(o.salt));
+    await crypto.subtle.decrypt({name:"AES-GCM", iv:ub64(o.iv)}, k, ub64(o.ct));
+    return true;
+  }catch(e){ return false; }
+}
+
+/* ===== 画面 ===== */
+function showLock(mode){
+  OPEN = false; PASS = null; lockMode = mode;
+  $("home").classList.add("hidden"); $("lock").classList.remove("hidden");
+  $("lkPass").value = ""; $("lkPass2").value = ""; $("lkErr").textContent = "";
+  const isNew = mode === "new";
+  $("lkPass2").classList.toggle("hidden", !isNew);
+  $("lkReset").classList.toggle("hidden", isNew);
+  $("lkBtn").textContent = isNew ? "決定" : "開く";
+  $("lkMsg").textContent = isNew ? "最初にパスコード（6〜12桁の数字）を決めてください" : "パスコードを入力してください";
+  const fid = !isNew && !!localStorage.getItem(FKEY);
+  $("lkFid").classList.toggle("hidden", !fid); $("lkOr").classList.toggle("hidden", !fid);
+  if(fid) $("lkMsg").textContent = "Face IDで開けます";
+}
+function showHome(auto){
+  OPEN = true;
+  $("lock").classList.add("hidden"); $("home").classList.remove("hidden");
+  fidUI();
+  const hasFid = !!localStorage.getItem(FKEY);
+  $("hMsg").textContent = hasFid ? "開いています…" : "Face IDを設定すると、次からFace IDで開けます";
+  if(auto && hasFid) setTimeout(go, 300);
+}
+function go(){ location.href = VIEW_URL; }
+
+$("lkBtn").onclick = async () => {
+  const p = $("lkPass").value.trim();
+  if(lockMode === "open"){
+    if(await check(p)){ PASS = p; showHome(true); }
+    else { $("lkErr").textContent = "パスコードが違います"; $("lkPass").value = ""; }
+    return;
+  }
+  if(!/^\d{6,12}$/.test(p)){ $("lkErr").textContent = "6〜12桁の数字にしてください"; return; }
+  if(p !== $("lkPass2").value.trim()){ $("lkErr").textContent = "2回の入力が一致しません"; return; }
+  await seal(p); PASS = p; localStorage.removeItem(FKEY); showHome(false);
+};
+$("lkPass").addEventListener("keydown", e => { if(e.key === "Enter") $("lkBtn").click(); });
+$("lkPass2").addEventListener("keydown", e => { if(e.key === "Enter") $("lkBtn").click(); });
+$("lkReset").onclick = () => {
+  if(!confirm("パスコードとFace IDの設定を消して、最初からやり直しますか？（閲覧先のデータは消えません）")) return;
+  localStorage.removeItem(SKEY); localStorage.removeItem(FKEY); location.reload();
+};
+$("goBtn").onclick = go;
+$("lockBtn").onclick = () => showLock("open");
+
+/* ===== Face ID（パスキー＋PRF）：PRFの秘密値でパスコードを暗号化して保存 ===== */
+async function prfGet(credId, prfSalt){
+  const a = await navigator.credentials.get({publicKey:{challenge:rnd(32), allowCredentials:[{type:"public-key", id:credId}],
+    userVerification:"required", timeout:60000, extensions:{prf:{eval:{first:prfSalt}}}}});
+  const r = a.getClientExtensionResults();
+  if(!r.prf || !r.prf.results || !r.prf.results.first) throw new Error("noprf");
+  return r.prf.results.first;
+}
+async function prfKey(out){ return crypto.subtle.importKey("raw", new Uint8Array(out).slice(0,32), {name:"AES-GCM"}, false, ["encrypt","decrypt"]); }
+async function saveFid(credId, prfSalt, out){
+  const k = await prfKey(out), iv = rnd(12);
+  const ct = await crypto.subtle.encrypt({name:"AES-GCM", iv}, k, enc.encode(PASS));
+  localStorage.setItem(FKEY, JSON.stringify({v:1, cred:b64(credId), salt:b64(prfSalt), iv:b64(iv), ct:b64(ct)}));
+}
+function fidUI(){
+  const on = !!localStorage.getItem(FKEY);
+  $("fidBtn").textContent = fidPending ? "もう一度Face IDで確認して完了" : on ? "Face IDを解除" : "Face IDで開けるようにする";
+  $("fidNote").textContent = fidPending ? "登録の仕上げです。ボタンを押してFace IDで確認してください。"
+    : on ? "Face IDで開けます。使えないときはパスコードで開けます。" : "";
+}
+function done(){ fidPending = null; fidUI(); $("hMsg").textContent = "Face IDで開けるようになりました"; }
+$("fidBtn").onclick = async () => {
+  if(!OPEN || !PASS){ showLock("open"); return; }
+  if(fidPending){
+    try{ const out = await prfGet(fidPending.id, fidPending.salt); await saveFid(fidPending.id, fidPending.salt, out); done(); }
+    catch(e){ $("fidNote").textContent = "Face IDの確認ができませんでした"; }
+    return;
+  }
+  if(localStorage.getItem(FKEY)){
+    if(!confirm("Face IDでの解除をやめて、パスコードだけにしますか？")) return;
+    localStorage.removeItem(FKEY); fidUI(); return;
+  }
+  if(!window.PublicKeyCredential){ alert("この画面ではFace IDを使えません。iPhoneのホーム画面のアイコンから開いて設定してください。"); return; }
+  const prfSalt = rnd(32);
+  try{
+    const c = await navigator.credentials.create({publicKey:{
+      rp:{name:"スコアノート"}, user:{id:rnd(16), name:"スコアノート", displayName:"スコアノート"},
+      challenge:rnd(32), pubKeyCredParams:[{type:"public-key", alg:-7},{type:"public-key", alg:-257}],
+      authenticatorSelection:{authenticatorAttachment:"platform", residentKey:"preferred", userVerification:"required"},
+      timeout:60000, extensions:{prf:{eval:{first:prfSalt}}}}});
+    const ext = c.getClientExtensionResults();
+    if(ext.prf && ext.prf.results && ext.prf.results.first){ await saveFid(c.rawId, prfSalt, ext.prf.results.first); done(); return; }
+    if(ext.prf && ext.prf.enabled === false){ alert("このiPhoneではFace IDでの設定に対応していません。"); return; }
+    try{ const out = await prfGet(c.rawId, prfSalt); await saveFid(c.rawId, prfSalt, out); done(); }
+    catch(e){ fidPending = {id:c.rawId, salt:prfSalt}; fidUI(); }
+  }catch(e){
+    alert(e && e.name === "NotAllowedError" ? "Face IDの登録がキャンセルされました。" : "Face IDを設定できませんでした（" + (e && e.name || "エラー") + "）");
+  }
+};
+$("lkFid").onclick = async () => {
+  $("lkErr").textContent = "";
+  try{
+    const f = JSON.parse(localStorage.getItem(FKEY));
+    const out = await prfGet(ub64(f.cred), ub64(f.salt));
+    const pt = await crypto.subtle.decrypt({name:"AES-GCM", iv:ub64(f.iv)}, await prfKey(out), ub64(f.ct));
+    const p = dec.decode(pt);
+    if(!(await check(p))) throw new Error("bad");
+    PASS = p; showHome(true);
+  }catch(e){
+    $("lkErr").textContent = (e && e.name === "NotAllowedError") ? "Face IDがキャンセルされました。パスコードでも開けます" : "Face IDで開けませんでした。パスコードで開いてください";
+  }
+};
+
+/* ===== 画面を離れたらすぐロック（アプリ切替画面にも映さない） ===== */
+window.addEventListener("pagehide", () => document.body.classList.add("shield"));
+document.addEventListener("visibilitychange", () => {
+  if(document.visibilityState === "hidden"){ document.body.classList.add("shield"); if(OPEN) showLock("open"); }
+  else document.body.classList.remove("shield");
+});
+window.addEventListener("pageshow", e => { document.body.classList.remove("shield"); if(e.persisted && OPEN) showLock("open"); });
+
+showLock(localStorage.getItem(SKEY) ? "open" : "new");
+</script>
+</body>
+</html>
